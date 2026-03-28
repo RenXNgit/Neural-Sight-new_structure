@@ -47,16 +47,30 @@ COMPLETE_HOLD_SEC = 1.2
 COMPLETE_DIST_THRESHOLD = 0.08
 TARGET_MOVE_COMPLETE_THRESHOLD = 0.12
 GRASP_ALIGN_THRESHOLD = 0.12
+TARGET_LOST_PATIENCE_FRAMES = int(os.getenv("TARGET_LOST_PATIENCE_FRAMES", "10"))
 
 TARGET_CN_MAP = {
     "bottle": "瓶子",
     "cup": "杯子",
     "phone": "手机",
+    "cellphone": "手机",
+    "cell phone": "手机",
+}
+
+TARGET_LABEL_ALIASES = {
+    "phone": "phone",
+    "cellphone": "phone",
+    "cell phone": "phone",
 }
 
 
+def canonicalize_label(label: str) -> str:
+    key = (label or "").strip().lower()
+    return TARGET_LABEL_ALIASES.get(key, key)
+
+
 def target_to_cn(label: str) -> str:
-    return TARGET_CN_MAP.get(label, label)
+    return TARGET_CN_MAP.get(canonicalize_label(label), label)
 
 # ============ FastAPI 应用初始化 ============
 app = FastAPI(title="SmartReach Accessibility", version="2.0.0")
@@ -119,6 +133,7 @@ class SystemState:
         self.grab_candidate_since = None
         self.last_target_center = None
         self.completed_until = 0.0
+        self.target_lost_frames = 0
 
 state = SystemState()
 
@@ -198,18 +213,20 @@ def generate_realtime_guidance(hand_info, target_info, h, w):
 def process_frame(frame: np.ndarray, target_label: str, target_selected: bool = False) -> Dict[str, Any]:
     now = time.time()
     h, w, _ = frame.shape
+    target_label = canonicalize_label(target_label)
     results = YOLO_MODEL(frame, verbose=False, conf=0.5)[0]
     target_info = None
     detections: List[Dict[str, Any]] = []
 
     for box in results.boxes:
         label = YOLO_MODEL.names[int(box.cls[0])]
+        canonical_label = canonicalize_label(label)
         x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
         conf = float(box.conf[0])
         detections.append(
             {"label": label, "confidence": conf, "bbox": [float(x1), float(y1), float(x2), float(y2)]}
         )
-        if target_info is None and label == target_label:
+        if target_info is None and canonical_label == target_label:
             cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
             area = (x2 - x1) * (y2 - y1) / (h * w)
             target_info = {"center": (cx, cy), "bbox": (x1, y1, x2, y2), "area": area, "conf": conf}
@@ -229,6 +246,15 @@ def process_frame(frame: np.ndarray, target_label: str, target_selected: bool = 
 
     target_cn = target_to_cn(target_label)
     distance_ratio = target_info["area"] if target_info else 0.0
+    if target_info is None:
+        state.target_lost_frames += 1
+    else:
+        state.target_lost_frames = 0
+    within_target_lost_patience = (
+        target_info is None
+        and state.target_seen_at is not None
+        and state.target_lost_frames <= TARGET_LOST_PATIENCE_FRAMES
+    )
 
     if not target_selected:
         instruction = "请问您需要什么？"
@@ -237,8 +263,12 @@ def process_frame(frame: np.ndarray, target_label: str, target_selected: bool = 
         state.target_seen_at = None
         state.grab_candidate_since = None
         state.last_target_center = None
+        state.target_lost_frames = 0
     elif now < state.completed_until:
         instruction = "任务完成，请问您需要什么？"
+    elif within_target_lost_patience:
+        # 临时丢帧时保持当前引导，避免单帧抖动导致频繁回到“正在寻找”。
+        instruction = state.current_instruction
     elif target_info is None:
         if state.phase != "searching":
             state.search_started_at = now
@@ -294,7 +324,7 @@ def process_frame(frame: np.ndarray, target_label: str, target_selected: bool = 
             state.last_target_center = target_info["center"]
 
     state.current_instruction = instruction
-    state.target_detected = target_info is not None
+    state.target_detected = (target_info is not None) or within_target_lost_patience
     state.hand_detected = hand_center is not None
     state.confidence = target_info["conf"] if target_info else 0.0
     state.distance_ratio = distance_ratio
@@ -399,7 +429,7 @@ def health():
 
 @app.post("/api/target")
 def api_set_target(body: Dict[str, str] = Body(...)):
-    target = body.get("target", "").strip()
+    target = canonicalize_label(body.get("target", "").strip())
     if not target:
         raise HTTPException(status_code=400, detail="target is required")
     state.target_label = target
@@ -409,6 +439,7 @@ def api_set_target(body: Dict[str, str] = Body(...)):
     state.target_seen_at = None
     state.grab_candidate_since = None
     state.last_target_center = None
+    state.target_lost_frames = 0
     state.completed_until = 0.0
     state.current_instruction = f"正在寻找{target_to_cn(target)}。"
     return {"target": target, "instruction": state.current_instruction}
@@ -419,7 +450,7 @@ def api_command(body: Dict[str, str] = Body(...)):
     if not cmd:
         raise HTTPException(status_code=400, detail="command is required")
     state.last_command = cmd
-    state.target_label = cmd.lower()
+    state.target_label = canonicalize_label(cmd)
     state.target_selected = True
     speak_async(f"Target set to {state.target_label}")
     return {"command": cmd, "target": state.target_label}
